@@ -611,7 +611,7 @@ class MainWindow(QMainWindow):
             self.restoreGeometry(g)
         updater.cleanup_old()
         self._update_checker = None
-        if UPDATE_REPO and self.settings.value("check_updates", True, type=bool):
+        if UPDATE_REPO and "--selftest" not in sys.argv and self.settings.value("check_updates", True, type=bool):
             QTimer.singleShot(4000, lambda: self.check_updates(silent=True))
 
     # ------------------------------------------------------------ acciones
