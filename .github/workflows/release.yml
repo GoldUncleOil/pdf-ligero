@@ -1,0 +1,99 @@
+name: Compilar y publicar
+
+on:
+  push:
+    tags: ["v*"]          # al publicar una versión nueva a mano (git tag v1.2.0)
+  schedule:
+    - cron: "0 6 * * 1"   # cada lunes: ¿hay motor PDF nuevo con correcciones?
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Comprobar motor PDF nuevo
+        id: bump
+        if: github.event_name != 'push'
+        run: python tools/bump_engine.py
+
+      - name: Decidir si se publica
+        id: go
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "publish=true" >> $GITHUB_OUTPUT
+            echo "tag=${GITHUB_REF_NAME}" >> $GITHUB_OUTPUT
+          elif [ "${{ steps.bump.outputs.changed }}" = "true" ]; then
+            echo "publish=true" >> $GITHUB_OUTPUT
+            echo "tag=v${{ steps.bump.outputs.version }}" >> $GITHUB_OUTPUT
+          else
+            echo "publish=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Instalar dependencias
+        if: steps.go.outputs.publish == 'true'
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Compilar PDFLigero.exe
+        if: steps.go.outputs.publish == 'true'
+        run: |
+          python tools/make_version_file.py
+          pyinstaller --noconfirm --clean PDFLigero.spec
+
+      - name: Autoprueba del ejecutable
+        if: steps.go.outputs.publish == 'true'
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath dist\PDFLigero.exe -ArgumentList "--selftest","selftest.json" -Wait -PassThru
+          Get-Content selftest.json
+          if ($p.ExitCode -ne 0) { throw "La autoprueba ha fallado" }
+
+      - name: Huella SHA-256
+        if: steps.go.outputs.publish == 'true'
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash dist\PDFLigero.exe -Algorithm SHA256).Hash.ToLower()
+          "$h  PDFLigero.exe" | Out-File -Encoding ascii -NoNewline dist\PDFLigero.exe.sha256
+          Get-Content dist\PDFLigero.exe.sha256
+
+      - name: Guardar cambio de versión y etiqueta
+        if: steps.go.outputs.publish == 'true' && steps.bump.outputs.changed == 'true'
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Motor PDF actualizado a PyMuPDF ${{ steps.bump.outputs.engine }}"
+          git tag "${{ steps.go.outputs.tag }}"
+          git push origin HEAD "${{ steps.go.outputs.tag }}"
+
+      - name: Publicar versión
+        if: steps.go.outputs.publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ steps.bump.outputs.changed }}" = "true" ]; then
+            NOTES="Motor PDF actualizado a PyMuPDF ${{ steps.bump.outputs.engine }}: correcciones de seguridad y estabilidad."
+          else
+            NOTES="$(git tag -l --format='%(contents)' "${{ steps.go.outputs.tag }}")"
+            [ -z "$NOTES" ] && NOTES="Nueva versión de PDF Ligero."
+          fi
+          gh release create "${{ steps.go.outputs.tag }}" dist/PDFLigero.exe dist/PDFLigero.exe.sha256 \
+            --title "PDF Ligero ${{ steps.go.outputs.tag }}" --notes "$NOTES"

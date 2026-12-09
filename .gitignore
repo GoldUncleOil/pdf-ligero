@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+build/
+dist/
+file_version.txt
+selftest.json
+*.log
