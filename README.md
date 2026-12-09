@@ -32,7 +32,7 @@ Si la hay, compila, ejecuta la autoprueba y publica una versión nueva automáti
 Para publicar una versión a mano: cambia `APP_VERSION` en `version.py`, haz commit y ejecuta
 `git tag -a v1.2.0 -m "Novedades…"` y `git push --follow-tags`.
 
-## Compilar en local
+## Compilar en local (Python 3.12 o superior)
 
 ```powershell
 pip install -r requirements.txt

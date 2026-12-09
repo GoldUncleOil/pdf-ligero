@@ -28,13 +28,25 @@ m = re.search(r"(?im)^pymupdf==([\d.]+)\s*$", req)
 current = m.group(1)
 with urllib.request.urlopen("https://pypi.org/pypi/pymupdf/json", timeout=30) as r:
     data = json.load(r)
-latest = data["info"]["version"]
-# solo versiones estables con ruedas para Windows
-files = data["releases"].get(latest, [])
-has_win = any("win_amd64" in f["filename"] for f in files)
 
-if vtuple(latest) <= vtuple(current) or not has_win:
-    output(changed="false", engine=current)
+
+def usable(v):
+    """Versión estable con ruedas para Windows."""
+    if re.search(r"[a-z]", v):  # rc, b, dev…
+        return False
+    return any("win_amd64" in f["filename"] and not f.get("yanked") for f in data["releases"].get(v, []))
+
+
+cands = [v for v in data["releases"] if usable(v)]
+major = vtuple(current)[0]
+same_major = [v for v in cands if vtuple(v)[0] == major]
+newer_major = [v for v in cands if vtuple(v)[0] > major]
+latest = max(same_major, key=vtuple) if same_major else current
+major_avail = max(newer_major, key=vtuple) if newer_major else ""
+
+if vtuple(latest) <= vtuple(current):
+    # Las versiones mayores pueden cambiar la API: se avisa, no se publican solas
+    output(changed="false", engine=current, major_available=major_avail)
     raise SystemExit(0)
 
 req = re.sub(r"(?im)^pymupdf==[\d.]+\s*$", f"pymupdf=={latest}", req)
@@ -49,4 +61,4 @@ parts[2] += 1
 new = ".".join(map(str, parts))
 src = re.sub(r'APP_VERSION\s*=\s*"[^"]+"', f'APP_VERSION = "{new}"', src)
 open(VER, "w", encoding="utf-8").write(src)
-output(changed="true", engine=latest, version=new)
+output(changed="true", engine=latest, version=new, major_available=major_avail)

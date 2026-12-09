@@ -9,6 +9,7 @@ on:
 
 permissions:
   contents: write
+  issues: write
 
 concurrency:
   group: release
@@ -30,6 +31,17 @@ jobs:
         id: bump
         if: github.event_name != 'push'
         run: python tools/bump_engine.py
+
+      - name: Avisar de versión mayor del motor (requiere revisión)
+        if: steps.bump.outputs.major_available != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          T="Motor PDF: disponible PyMuPDF ${{ steps.bump.outputs.major_available }} (versión mayor)"
+          if ! gh issue list --state open --search "$T in:title" --json number --jq '.[0].number' | grep -q .; then
+            gh issue create --title "$T" --body "Hay una versión mayor nueva del motor PDF. Puede cambiar su API, así que no se publica automáticamente: hay que probarla y actualizar requirements.txt a mano."
+          fi
 
       - name: Decidir si se publica
         id: go

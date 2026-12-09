@@ -126,6 +126,8 @@ class PageWidget(QWidget):
         p.end()
 
     def _lazy_render(self):
+        if self.viewer.doc is None or self.index >= len(self.viewer.doc) or self not in self.viewer.pages:
+            return  # página eliminada mientras esperaba
         if self._pix is not None and self._pix_zoom == self.viewer.zoom:
             return
         # solo renderizar si está visible
@@ -262,7 +264,9 @@ class DocView(QScrollArea):
         self.search_hits = {}
         self.current_hit = None
         if doc is None:
+            self.current = 0
             return
+        self.current = max(0, min(self.current, len(doc) - 1))
         for i in range(len(doc)):
             w = PageWidget(self, i)
             self.pages.append(w)
@@ -1928,82 +1932,14 @@ PageWidget.mouseReleaseEvent = _release_with_stamp
 PageWidget.mousePressEvent = _press_with_stamp
 
 
-def selftest(out_path: str | None) -> int:
-    """Prueba automática sin ventana (la usa también la compilación en GitHub)."""
-    import traceback
-    from print_engine import PrintSettings, build_sheets, render_sheet_image, export_layout_pdf
-    res = {"version": APP_VERSION, "checks": {}}
-    ok = True
-
-    def check(name, fn):
-        nonlocal ok
-        try:
-            res["checks"][name] = fn() or "ok"
-        except Exception:
-            ok = False
-            res["checks"][name] = "FALLO: " + traceback.format_exc(limit=3)
-
-    d = fitz.open()
-    p = d.new_page()
-    p.insert_textbox(fitz.Rect(50, 60, 550, 160), "Párrafo de prueba para el editor de PDF Ligero.",
-                     fontsize=13, fontname="helv")
-    src = fitz.open()
-    sp = src.new_page(width=400, height=100)
-    sp.insert_text((20, 60), "Prueba OCR 2024", fontsize=30, fontname="helv")
-    p.insert_image(fitz.Rect(50, 400, 450, 500), pixmap=sp.get_pixmap(dpi=150))
-    fm = FontManager()
-
-    def t_edit():
-        info = find_block(p, fitz.Point(60, 70))
-        assert info, "no se encontró el párrafo"
-        spec = fm.resolve(d, p, info["font"], info["flags"], "Texto editado ñ")
-        replace_block(p, info, "Texto editado ñ", spec, info["size"], info["color"], info["align"])
-        assert "Texto editado ñ" in p.get_text(), "el texto no se sustituyó"
-        return f"ok ({spec['label']}, {len(fm.faces)} fuentes)"
-
-    def t_ocr():
-        langs = ocr_mod.languages()
-        if not langs:
-            return "omitido: sin idiomas OCR en este Windows"
-        lines = ocr_mod.ocr_region(p, fitz.Rect(50, 400, 450, 500))
-        txt = " ".join(l[0] for l in lines)
-        assert "2024" in txt, f"OCR inesperado: {txt!r}"
-        return f"ok ({txt})"
-
-    def t_print():
-        for lay in ("normal", "nup", "booklet", "poster"):
-            st = PrintSettings(layout=lay, color_mode="gray")
-            sh = build_sheets(d, st)
-            assert sh, lay
-            render_sheet_image(d, sh[0], st, 20)
-        import tempfile
-        export_layout_pdf(d, build_sheets(d, PrintSettings(layout="nup")), PrintSettings(layout="nup"),
-                          os.path.join(tempfile.gettempdir(), "pdfligero_selftest.pdf"))
-
-    def t_update():
-        assert updater.parse_version("v1.10.0") > updater.parse_version("1.9.9")
-
-    check("editar_texto", t_edit)
-    check("ocr", t_ocr)
-    check("impresion", t_print)
-    check("actualizador", t_update)
-    res["ok"] = ok
-    txt = json.dumps(res, ensure_ascii=False, indent=1)
-    if out_path:
-        with open(out_path, "w", encoding="utf-8") as f:
-            f.write(txt)
-    else:
-        print(txt)
-    return 0 if ok else 1
-
-
 def main():
     if "--selftest" in sys.argv:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         app = QApplication(sys.argv)
         i = sys.argv.index("--selftest")
         out = sys.argv[i + 1] if len(sys.argv) > i + 1 else None
-        sys.exit(selftest(out))
+        import selftest as _st
+        sys.exit(_st.run(out, sys.modules[__name__]))
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
