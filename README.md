@@ -8,9 +8,12 @@ Sin cuentas, sin anuncios y sin telemetría.
 ## Funciones
 
 - **Lectura:** miniaturas, búsqueda, zoom, pantalla completa, arrastrar y soltar.
-- **Edición de texto como en Acrobat:** clic en un párrafo para reescribirlo. Detecta la
-  tipografía, el tamaño, el color y la alineación originales. Usa la fuente incrustada,
-  la instalada en Windows o la descarga de **Google Fonts** si falta.
+- **Edición de texto como en Acrobat:** clic en un párrafo para editarlo. Cada línea se queda en
+  su sitio y solo se reescriben las líneas que cambias. Se conservan las negritas, los colores y
+  la justificación.
+- **Detección de tipografías:** al editar se muestra qué tipografía usa el texto y si la tienes.
+  Puede ser una fuente de Windows, una incluida en el PDF, una de Google Fonts (con botón para
+  descargarla) o una propia que añadas desde un archivo `.ttf`/`.otf` (botón «＋ Tipografía»).
 - **OCR (reconocimiento de texto)** con el motor integrado de Windows, sin conexión: copiar el
   texto de una imagen, convertirlo en texto editable o hacer buscable un PDF escaneado.
 - **Anotaciones:** resaltado, comentarios, notas, dibujo y firma, rectángulos, imágenes.

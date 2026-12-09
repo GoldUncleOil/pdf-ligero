@@ -26,7 +26,8 @@ from print_dialog import AdvancedPrintDialog  # noqa: E402
 from fonts import FontManager  # noqa: E402
 from editor_ui import (InlineEditor, TextFormatBar, FontsDialog, OcrDialog,  # noqa: E402
                        register_app_fonts, qt_family_for)
-from pdf_edit import find_block, replace_block, write_text, ocr_lines_to_text, make_searchable  # noqa: E402
+from pdf_edit import (find_block, replace_block, write_text, ocr_lines_to_text,  # noqa: E402
+                      make_searchable, edit_lines)
 import ocr as ocr_mod  # noqa: E402
 import updater  # noqa: E402
 from version import APP_VERSION, UPDATE_REPO  # noqa: E402
@@ -287,6 +288,10 @@ class DocView(QScrollArea):
 
     # zoom ---------------------------------------------------------------
     def set_zoom(self, z, fit=None):
+        z = max(0.1, min(8.0, z))
+        if abs(z - self.zoom) < 1e-3 and self.pages and self.pages[0].width() > 0:
+            self.fit_mode = fit
+            return  # nada que cambiar (p. ej. al mostrarse una barra de herramientas)
         w = self.window()
         if getattr(w, "editor", None) is not None:
             w.commit_edit()
@@ -603,6 +608,9 @@ class MainWindow(QMainWindow):
         self.fmt_bar.apply.connect(self.commit_edit)
         self.fmt_bar.discard.connect(self.cancel_edit)
         self.fmt_bar.manage_fonts.connect(self.open_fonts)
+        self.fmt_bar.download_font.connect(self.download_google_font)
+        self.fmt_bar.add_font_file.connect(self.add_font_files)
+        self.fmt_bar.chk_reflow.toggled.connect(lambda *_: self._restyle_editor())
         self.view.pageChanged.connect(self.on_page_changed)
         self.view.zoomChanged.connect(self.on_zoom_changed)
         self.update_ui()
@@ -1333,6 +1341,13 @@ class MainWindow(QMainWindow):
             self.commit_edit()
             return
         info = find_block(pw.page, pw.to_pdf(pos))
+        if info and info["garbled"]:
+            QMessageBox.warning(
+                self, "Editar texto",
+                "Este texto usa una tipografía sin tabla de caracteres (habitual en PDF generados por "
+                "algunos programas), así que no se puede leer ni editar con fiabilidad.\n\n"
+                "Alternativa: usa la herramienta OCR sobre esa zona para convertirlo en texto editable.")
+            return
         self.open_editor(pw, info, pos)
 
     def open_editor(self, pw, info, pos):
@@ -1353,13 +1368,19 @@ class MainWindow(QMainWindow):
         pad = 4
         ed.setGeometry(int(r.x()) - pad, int(r.y()) - pad, int(r.width()) + 2 * pad + 6, int(r.height()) + 2 * pad)
         ed.min_h = int(r.height()) + 2 * pad
+        ed.min_w = int(r.width()) + 2 * pad + 6
         self.editor, self.editor_page, self.editor_info, self.editor_origin = ed, pw, info, r
         self.fmt_bar.load(label or "(texto nuevo)", fmt["size"], fmt["color"], fmt["bold"], fmt["italic"],
                           fmt["align"])
+        self.fmt_bar.chk_reflow.blockSignals(True)
+        self.fmt_bar.chk_reflow.setChecked(False)
+        self.fmt_bar.chk_reflow.setEnabled(bool(info))
+        self.fmt_bar.chk_reflow.blockSignals(False)
         if not info:
             i = self.fmt_bar.cb_font.findData(self.last_text_fmt["family"])
             if i >= 0:
                 self.fmt_bar.cb_font.setCurrentIndex(i)
+        self._refresh_detection()
         self.fmt_bar.show()
         ed.setPlainText(text)
         self._restyle_editor()
@@ -1369,8 +1390,17 @@ class MainWindow(QMainWindow):
         ed.setFocus()
         ed.moveCursor(ed.textCursor().MoveOperation.End)
         self.statusBar().showMessage(
-            ("Editando párrafo en «%s». " % label if label else "Texto nuevo. ")
-            + "Ctrl+Intro o clic fuera para aplicar · Esc para cancelar", 8000)
+            ("Editando texto en «%s». Cada línea se queda en su sitio. " % label if label else "Texto nuevo. ")
+            + "Ctrl+Intro o clic fuera para aplicar · Esc para cancelar", 10000)
+
+    def _detect(self, info, page):
+        return [self.fm.availability(f, fl, self.doc, page) for f, fl in info["fonts"][:4]]
+
+    def _refresh_detection(self):
+        if self.editor is None:
+            return
+        info = self.editor_info
+        self.fmt_bar.set_detection(self._detect(info, self.editor_page.page) if info else None)
 
     def _restyle_editor(self):
         if self.editor is None:
@@ -1379,6 +1409,7 @@ class MainWindow(QMainWindow):
         info = self.editor_info
         if fam == TextFormatBar.ORIGINAL:
             fam = qt_family_for(self.fm, info["font"], info["flags"]) if info else self.last_text_fmt["family"]
+        self.editor.set_wrap(self.fmt_bar.chk_reflow.isChecked() or info is None)
         self.editor.apply_style(fam, self.fmt_bar.sp_size.value() * self._z(), self.fmt_bar.color,
                                 self.fmt_bar.b_bold.isChecked(), self.fmt_bar.b_italic.isChecked(),
                                 self.fmt_bar.cb_align.currentIndex())
@@ -1388,36 +1419,79 @@ class MainWindow(QMainWindow):
             self.editor.hide()
             self.editor.deleteLater()
         self.editor = self.editor_page = self.editor_info = self.editor_origin = None
+        if hasattr(self, "fmt_bar"):
+            self.fmt_bar.set_detection(None)
 
     def cancel_edit(self):
         self._close_editor()
         self.statusBar().showMessage("Edición cancelada", 2000)
 
-    def _resolve_font(self, page, base_font, flags, text, fam, bold, italic):
-        want = None if fam == TextFormatBar.ORIGINAL else fam
-        spec = self.fm.resolve(self.doc, page, base_font, flags, text, want_family=want, bold=bold, italic=italic)
-        if "sustituta" in spec["label"]:
-            name = want or base_font
-            g = self.fm.google_name(name)
-            if g:
+    def download_google_font(self, family):
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            self.fm.google_download(family)
+        except Exception as ex:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, "Google Fonts", f"No se pudo descargar «{family}»:\n{ex}")
+            return False
+        QApplication.restoreOverrideCursor()
+        register_app_fonts(self.fm)
+        self.fmt_bar.reload_fonts(self.editor_info["font"].split("+", 1)[-1] if self.editor_info else None)
+        self._refresh_detection()
+        self._restyle_editor()
+        self.statusBar().showMessage(f"Tipografía «{family}» descargada", 4000)
+        return True
+
+    def add_font_files(self):
+        files, _ = QFileDialog.getOpenFileNames(self, "Añadir tipografías (.ttf / .otf)",
+                                                self.settings.value("font_dir", os.path.expanduser("~")),
+                                                "Tipografías (*.ttf *.otf)")
+        if not files:
+            return False
+        self.settings.setValue("font_dir", os.path.dirname(files[0]))
+        try:
+            fams = self.fm.import_files(files)
+        except Exception as ex:
+            QMessageBox.warning(self, "Tipografías", f"No se pudo añadir:\n{ex}")
+            return False
+        register_app_fonts(self.fm)
+        self.fmt_bar.reload_fonts(self.editor_info["font"].split("+", 1)[-1] if self.editor_info else None)
+        self._refresh_detection()
+        self._restyle_editor()
+        self.statusBar().showMessage("Tipografía añadida: " + ", ".join(fams), 5000)
+        return True
+
+    def _ensure_fonts(self, page, fonts) -> bool:
+        """Antes de escribir: ofrece descargar o añadir las tipografías que falten.
+        Devuelve False si el usuario cancela."""
+        for f, fl in fonts:
+            a = self.fm.availability(f, fl, self.doc, page)
+            if a["status"] == "google":
                 r = QMessageBox.question(
                     self, "Tipografía no instalada",
-                    f"La tipografía «{g}» no está en tu equipo, pero es gratuita en Google Fonts.\n\n"
-                    "¿Descargarla para que el texto quede igual que el original?")
+                    f"El texto usa «{a['name']}», que no está en tu equipo pero es gratuita en Google Fonts "
+                    f"(«{a['google']}»).\n\n¿Descargarla para que quede igual que el original?",
+                    QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel)
+                if r == QMessageBox.Cancel:
+                    return False
                 if r == QMessageBox.Yes:
-                    QApplication.setOverrideCursor(Qt.WaitCursor)
-                    try:
-                        self.fm.google_download(g)
-                        register_app_fonts(self.fm)
-                        self.fmt_bar.reload_fonts()
-                    except Exception as ex:
-                        QApplication.restoreOverrideCursor()
-                        QMessageBox.warning(self, "Google Fonts", f"No se pudo descargar:\n{ex}")
-                    else:
-                        QApplication.restoreOverrideCursor()
-                    spec = self.fm.resolve(self.doc, page, base_font, flags, text, want_family=want,
-                                           bold=bold, italic=italic)
-        return spec
+                    self.download_google_font(a["google"])
+            elif a["status"] == "missing":
+                box = QMessageBox(self)
+                box.setWindowTitle("Tipografía no instalada")
+                box.setIcon(QMessageBox.Warning)
+                box.setText(f"El texto usa «{a['name']}», que no está en tu equipo ni en Google Fonts.")
+                box.setInformativeText("Si tienes el archivo de la tipografía (.ttf u .otf) añádelo y el texto "
+                                       "quedará igual. Si no, se usará una parecida y podría notarse la diferencia.")
+                b_file = box.addButton("Tengo el archivo…", QMessageBox.ActionRole)
+                b_sub = box.addButton("Usar una parecida", QMessageBox.AcceptRole)
+                box.addButton("Cancelar", QMessageBox.RejectRole)
+                box.exec()
+                if box.clickedButton() is b_file:
+                    self.add_font_files()
+                elif box.clickedButton() is not b_sub:
+                    return False
+        return True
 
     def commit_edit(self):
         if self.editor is None:
@@ -1429,38 +1503,62 @@ class MainWindow(QMainWindow):
         size = bar.sp_size.value()
         color = bar.rgb()
         bold, italic, align = bar.b_bold.isChecked(), bar.b_italic.isChecked(), bar.cb_align.currentIndex()
+        reflow = bar.chk_reflow.isChecked()
         unchanged_fmt = info is not None and fam == TextFormatBar.ORIGINAL and abs(size - info["size"]) < 0.05 \
             and (bold, italic, align) == (info["bold"], info["italic"], info["align"]) \
             and all(abs(a - b) < 0.01 for a, b in zip(color, info["color"]))
-        if (info is None and not text) or (info is not None and text == info["text"] and unchanged_fmt):
+        if (info is None and not text) or (info is not None and text == info["text"] and unchanged_fmt and not reflow):
             self._close_editor()
             return
         page = pw.page
+        # comprobar tipografías antes de tocar nada (se puede cancelar sin perder lo escrito)
+        if info and fam == TextFormatBar.ORIGINAL:
+            needed = info["fonts"]
+        else:
+            needed = [(fam if fam != TextFormatBar.ORIGINAL else self.last_text_fmt["family"], 0)]
+        ed.hide()
+        if not self._ensure_fonts(page, needed):
+            ed.show()
+            ed.setFocus()
+            return
         self._close_editor()
+        subs = []
         try:
             self.snapshot()
-            if info:
-                spec = self._resolve_font(page, info["font"], info["flags"], text or "x", fam, bold, italic)
-                replace_block(page, info, text, spec, size, color, align)
+            if info and not reflow:
+                override = None if unchanged_fmt else {
+                    "family": None if fam == TextFormatBar.ORIGINAL else fam,
+                    "bold": bold, "italic": italic, "size": size, "color": color}
+                if override is None or not unchanged_fmt:
+                    info = dict(info)
+                    info["align"] = align
+                subs = edit_lines(page, info, text, self.fm, self.doc, override)
+                label = "tipografía original conservada" if not subs else \
+                    "sustituida: " + ", ".join(f"{a} → {b}" for a, b in subs[:3])
+            elif info:
+                paras = [" ".join(l.strip() for l in p.split("\n")) for p in text.split("\n\n")]
+                spec = self.fm.resolve(self.doc, page, info["font"], info["flags"], text or "x",
+                                       want_family=None if fam == TextFormatBar.ORIGINAL else fam,
+                                       bold=bold, italic=italic)
+                replace_block(page, info, "\n".join(paras), spec, size, color, align)
+                label = spec["label"]
             else:
                 base = fam if fam != TextFormatBar.ORIGINAL else self.last_text_fmt["family"]
-                spec = self._resolve_font(page, base, 0, text, base, bold, italic)
+                spec = self.fm.resolve(self.doc, page, base, 0, text, want_family=base, bold=bold, italic=italic)
                 z = self._z()
                 rr = fitz.Rect(r.x() / z, r.y() / z, r.right() / z, r.bottom() / z) * page.derotation_matrix
                 rr.normalize()
                 write_text(page, rr, text, spec, size, color, align, rotate=page.rotation)
                 self.last_text_fmt = {"family": base, "size": size, "color": color, "bold": bold,
                                       "italic": italic, "align": align}
+                label = spec["label"]
         except Exception as ex:
             QMessageBox.critical(self, "Editar texto", f"No se pudo aplicar el cambio:\n{ex}")
             if self.undo_stack:
                 self._restore(self.undo_stack.pop())
             return
         self.modified(pw.index)
-        if text:
-            self.statusBar().showMessage(f"Texto aplicado · fuente: {spec['label']}", 6000)
-        else:
-            self.statusBar().showMessage("Texto eliminado", 4000)
+        self.statusBar().showMessage(f"Texto aplicado · {label}" if text else "Texto eliminado", 7000)
 
     # ------------------------------------------------------------ OCR
     def ocr_zone(self, index, rect_rot):

@@ -20,12 +20,13 @@ FONT_DIRS_SYS = [os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts"),
 STYLE_WORDS = {"bold", "italic", "oblique", "regular", "normal", "book", "roman", "semibold", "demibold",
                "light", "medium", "black", "heavy", "thin", "extralight", "extrabold", "ultrabold",
                "condensed", "narrow", "semilight", "it", "bd", "bi", "bolditalic", "boldoblique",
-               "mt", "ps", "psmt", "std", "pro", "lt"}
+               "mt", "ps", "psmt", "std", "pro", "lt", "semi", "demi", "extra", "ultra", "variable", "vf"}
 
 
 def data_dir() -> str:
-    base = os.environ.get("APPDATA", os.path.expanduser("~"))
-    d = os.path.join(base, "PDFLigero")
+    # PDFLIGERO_DATA permite a la autoprueba usar una carpeta temporal
+    d = os.environ.get("PDFLIGERO_DATA") or os.path.join(
+        os.environ.get("APPDATA", os.path.expanduser("~")), "PDFLigero")
     os.makedirs(d, exist_ok=True)
     return d
 
@@ -60,6 +61,44 @@ def style_of(name: str, flags: int = 0) -> tuple[bool, bool]:
         or bool(re.search(r"(^|[^a-z])bd($|[^a-z])", n))
     italic = bool(flags & 2) or "italic" in n or "oblique" in n or n.endswith("-it") or n.endswith(",italic")
     return bold, italic
+
+
+def read_font_names(path: str) -> list[dict]:
+    """Lee familia, estilo y nombre PostScript de un .ttf/.otf/.ttc (tabla 'name')."""
+    import struct
+    data = open(path, "rb").read()
+    offsets = [0]
+    if data[:4] == b"ttcf":
+        n = struct.unpack(">I", data[8:12])[0]
+        offsets = list(struct.unpack(f">{n}I", data[12:12 + 4 * n]))
+    out = []
+    for off in offsets:
+        num = struct.unpack(">H", data[off + 4:off + 6])[0]
+        name_off = None
+        for t in range(num):
+            rec = data[off + 12 + 16 * t: off + 28 + 16 * t]
+            if rec[:4] == b"name":
+                name_off = struct.unpack(">I", rec[8:12])[0]
+        if name_off is None:
+            continue
+        _, count, str_off = struct.unpack(">HHH", data[name_off:name_off + 6])
+        names = {}
+        for r in range(count):
+            pid, eid, lid, nid, ln, o = struct.unpack(">6H", data[name_off + 6 + 12 * r: name_off + 18 + 12 * r])
+            raw = data[name_off + str_off + o: name_off + str_off + o + ln]
+            if pid == 3 or pid == 0:
+                txt = raw.decode("utf-16-be", "ignore")
+            else:
+                txt = raw.decode("latin-1", "ignore")
+            # preferir inglés (0x409) en Windows
+            if nid not in names or (pid == 3 and lid == 0x409):
+                names[nid] = txt
+        family = names.get(16) or names.get(1) or os.path.splitext(os.path.basename(path))[0]
+        sub = names.get(17) or names.get(2) or "Regular"
+        bold, italic = style_of(sub)
+        out.append({"family": family.strip(), "style": sub.strip(), "bold": bold, "italic": italic,
+                    "postscript": names.get(6, ""), "full": names.get(4, "")})
+    return out
 
 
 class FontFace:
@@ -139,7 +178,7 @@ class FontManager:
         for m in meta:
             p = os.path.join(fonts_dir(), m["file"])
             if os.path.exists(p):
-                self.faces.append(FontFace(m["family"], m["bold"], m["italic"], p, 0, "google"))
+                self.faces.append(FontFace(m["family"], m["bold"], m["italic"], p, 0, m.get("source", "google")))
 
     def families(self) -> list[str]:
         seen = {}
@@ -316,6 +355,59 @@ class FontManager:
         self.reload()
         return saved
 
+    # ------------------------------------------------------------- fuentes propias
+    def import_files(self, paths: list[str]) -> list[str]:
+        """Copia .ttf/.otf a la carpeta de la app y los registra. Devuelve las familias añadidas."""
+        import shutil
+        meta_path = os.path.join(fonts_dir(), "index.json")
+        try:
+            meta = json.load(open(meta_path, encoding="utf-8"))
+        except Exception:
+            meta = []
+        added = []
+        for p in paths:
+            if not p.lower().endswith((".ttf", ".otf")):
+                raise ValueError(f"{os.path.basename(p)}: solo se admiten archivos .ttf u .otf")
+            fitz.Font(fontfile=p)  # valida
+            info = read_font_names(p)[0]
+            fname = os.path.basename(p)
+            dest = os.path.join(fonts_dir(), fname)
+            if os.path.abspath(dest) != os.path.abspath(p):
+                shutil.copyfile(p, dest)
+            meta = [m for m in meta if m["file"] != fname]
+            meta.append({"family": info["family"], "bold": info["bold"], "italic": info["italic"],
+                         "file": fname, "source": "local", "postscript": info["postscript"]})
+            added.append(info["family"])
+        json.dump(meta, open(meta_path, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        self.reload()
+        return sorted(set(added))
+
+    def availability(self, pdf_font: str, flags: int = 0, doc=None, page=None) -> dict:
+        """¿Tenemos la tipografía que usa el PDF?
+        status: installed|downloaded|local|embedded|standard|google|missing"""
+        bold, italic = style_of(pdf_font, flags)
+        clean = pdf_font.split("+", 1)[-1]
+        face = self.find(clean, bold, italic)
+        if face:
+            st = {"system": "installed", "google": "downloaded"}.get(face.source, face.source)
+            return {"status": st, "face": face, "name": clean}
+        n = norm(clean, True)
+        if n.startswith(("helvetica", "times", "courier", "symbol", "zapfdingbats")):
+            return {"status": "standard", "name": clean}
+        if doc is not None and page is not None:
+            buf, subset = self.embedded_font(doc, page, pdf_font)
+            if buf and not subset:
+                try:
+                    if fitz.Font(fontbuffer=buf).has_glyph(ord("a")):
+                        return {"status": "embedded", "name": clean,
+                                "google": self.google_name(clean, network=False)}
+                except Exception:
+                    pass
+        g = self.google_name(clean, network=False)
+        if g:
+            return {"status": "google", "google": g, "name": clean}
+        return {"status": "missing", "name": clean}
+
     def google_has(self, family: str) -> bool:
         try:
             lst = self.google_list()
@@ -324,7 +416,11 @@ class FontManager:
         n = norm(family)
         return any(norm(f["family"]) == n for f in lst)
 
-    def google_name(self, family: str) -> str | None:
+    def google_name(self, family: str, network: bool = True) -> str | None:
+        if not network and self._gf_list is None:
+            cache = os.path.join(data_dir(), "google_fonts.json")
+            if not os.path.exists(cache):
+                return None
         try:
             lst = self.google_list()
         except Exception:
@@ -332,6 +428,10 @@ class FontManager:
         n = norm(family)
         for f in lst:
             if norm(f["family"]) == n:
+                return f["family"]
+        nl = norm(family, True)   # «Montserrat-SemiBold» -> Montserrat
+        for f in lst:
+            if norm(f["family"], True) == nl:
                 return f["family"]
         return None
 

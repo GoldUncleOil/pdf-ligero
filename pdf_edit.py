@@ -2,7 +2,9 @@
 la tipografía, insertar texto nuevo y convertir texto reconocido por OCR."""
 from __future__ import annotations
 
+import difflib
 import math
+import re
 import statistics
 
 import pymupdf as fitz
@@ -17,6 +19,37 @@ def int_to_rgb(c: int) -> tuple[float, float, float]:
 def dir_to_rotate(d) -> int:
     ang = math.degrees(math.atan2(-d[1], d[0]))
     return int(round(ang / 90.0)) * 90 % 360
+
+
+def _is_garbled(text: str) -> bool:
+    """Texto sin mapa de caracteres (fuentes Type3 o sin ToUnicode): no se puede editar bien."""
+    if not text:
+        return False
+    bad = sum(1 for c in text if c == "\ufffd" or 0xE000 <= ord(c) <= 0xF8FF or (ord(c) < 32 and c not in "\t\n"))
+    return bad / max(1, len(text)) > 0.2
+
+
+def _line_data(l) -> dict:
+    """Texto de una línea con el estilo de cada carácter."""
+    spans = [s for s in l["spans"] if s["text"]]
+    text = ""
+    styles = []          # índice de estilo por carácter
+    style_list = []      # (font, flags, size, color)
+    for s in spans:
+        st = (s["font"], s["flags"], round(s["size"], 2), s["color"])
+        if st not in style_list:
+            style_list.append(st)
+        k = style_list.index(st)
+        t = s["text"].replace("\xa0", " ")
+        text += t
+        styles += [k] * len(t)
+    # quitar espacios finales
+    while text.endswith(" "):
+        text = text[:-1]
+        styles.pop()
+    o = spans[0]["origin"] if spans else (l["bbox"][0], l["bbox"][3])
+    return {"text": text, "styles": styles, "style_list": style_list, "origin": fitz.Point(o),
+            "bbox": fitz.Rect(l["bbox"]), "dir": tuple(l["dir"]), "spans": spans}
 
 
 def find_block(page, pt: fitz.Point, mode: str = "block") -> dict | None:
@@ -41,30 +74,23 @@ def find_block(page, pt: fitz.Point, mode: str = "block") -> dict | None:
     if not best:
         return None
     b, lines = best
+    ld = [_line_data(l) for l in lines]
     spans = [s for l in lines for s in l["spans"] if s["text"].strip()]
     main = max(spans, key=lambda s: len(s["text"]))
     rect = fitz.Rect(lines[0]["bbox"])
     for l in lines[1:]:
         rect |= fitz.Rect(l["bbox"])
-    # unir líneas partidas por el ajuste automático; conservar saltos intencionados
-    texts = ["".join(s["text"] for s in l["spans"]).replace("\xa0", " ").rstrip() for l in lines]
-    text = texts[0] if texts else ""
-    for i in range(1, len(texts)):
-        prev_w = lines[i - 1]["bbox"][2] - lines[i - 1]["bbox"][0]
-        wrapped = prev_w >= 0.72 * rect.width and not texts[i - 1].endswith((".", ":", ";"))
-        if texts[i - 1].endswith("-") and wrapped:
-            text = text[:-1] + texts[i].lstrip()
-        else:
-            text += (" " if wrapped else "\n") + texts[i].lstrip()
-    # interlineado
+    text = "\n".join(x["text"] for x in ld)
     size = main["size"]
-    lh = None
-    if len(lines) > 1:
-        gaps = [lines[i + 1]["spans"][0]["origin"][1] - lines[i]["spans"][0]["origin"][1]
-                for i in range(len(lines) - 1)]
-        gaps = [g for g in gaps if g > 0]
+    gap = None
+    if len(ld) > 1:
+        dx, dy = ld[0]["dir"]
+        perp = (-dy, dx)
+        gaps = [(ld[i + 1]["origin"].x - ld[i]["origin"].x) * perp[0] + (ld[i + 1]["origin"].y - ld[i]["origin"].y) * perp[1]
+                for i in range(len(ld) - 1)]
+        gaps = [g for g in gaps if g > 0.5]
         if gaps:
-            lh = statistics.median(gaps) / size
+            gap = statistics.median(gaps)
     # alineación
     align = 0
     if len(lines) > 1:
@@ -72,19 +98,40 @@ def find_block(page, pt: fitz.Point, mode: str = "block") -> dict | None:
         x1s = [l["bbox"][2] for l in lines]
         cs = [(a + c) / 2 for a, c in zip(x0s, x1s)]
         if max(x0s) - min(x0s) < 2:
-            align = 3 if max(x1s[:-1]) - min(x1s[:-1]) < 2 and len(lines) > 2 else 0
+            align = 3 if len(lines) > 2 and max(x1s[:-1]) - min(x1s[:-1]) < 2 else 0
         elif max(cs) - min(cs) < 3:
             align = 1
         elif max(x1s) - min(x1s) < 2:
             align = 2
     bold, italic = style_of(main["font"], main["flags"])
+    fonts = []
+    for x in ld:
+        for st in x["style_list"]:
+            if st[0] not in [f[0] for f in fonts]:
+                fonts.append((st[0], st[1]))
     return {
-        "rect": rect, "text": text, "font": main["font"], "size": size, "flags": main["flags"],
+        "rect": rect, "text": text, "lines": ld, "font": main["font"], "size": size, "flags": main["flags"],
         "color": int_to_rgb(main["color"]), "bold": bold, "italic": italic,
-        "rotate": dir_to_rotate(lines[0]["dir"]), "lineheight": lh, "align": align,
-        "line_rects": [fitz.Rect(l["bbox"]) for l in lines], "multiline": len(lines) > 1,
-        "ascender": main.get("ascender", 0.9), "descender": main.get("descender", -0.2),
+        "rotate": dir_to_rotate(lines[0]["dir"]), "gap": gap or size * 1.2,
+        "lineheight": (gap / size) if gap else None, "align": align,
+        "line_rects": [x["bbox"] for x in ld], "multiline": len(lines) > 1,
+        "fonts": fonts, "garbled": _is_garbled(text),
     }
+
+
+def join_wrapped(info: dict) -> str:
+    """Une líneas partidas por el ajuste automático (para el modo «reajustar párrafo»)."""
+    ld = info["lines"]
+    texts = [x["text"] for x in ld]
+    text = texts[0] if texts else ""
+    for i in range(1, len(texts)):
+        prev_w = ld[i - 1]["bbox"].width
+        wrapped = prev_w >= 0.72 * info["rect"].width and not texts[i - 1].endswith((".", ":", ";"))
+        if texts[i - 1].endswith("-") and wrapped:
+            text = text[:-1] + texts[i].lstrip()
+        else:
+            text += (" " if wrapped else "\n") + texts[i].lstrip()
+    return text
 
 
 def _font_obj(spec: dict) -> fitz.Font:
@@ -158,6 +205,155 @@ def replace_block(page, info: dict, new_text: str, spec: dict, size: float, colo
     rect = fitz.Rect(info["rect"])
     return write_text(page, rect + (0, 0, 0, size * 0.25), new_text, spec, size, color, align,
                       info["rotate"], info.get("lineheight"), allow_widen=not info.get("multiline"))
+
+
+class FontCache:
+    """Resuelve e instala una vez por página cada tipografía necesaria."""
+
+    def __init__(self, fm: FontManager, doc, page):
+        self.fm, self.doc, self.page = fm, doc, page
+        self.cache = {}
+        self.substitutes = []
+
+    def get(self, font_name, flags, text, want=None, bold=None, italic=None):
+        key = (font_name, flags, want, bold, italic)
+        if key not in self.cache:
+            spec = self.fm.resolve(self.doc, self.page, font_name, flags, text, want_family=want,
+                                   bold=bold, italic=italic)
+            if "sustituta" in spec["label"]:
+                self.substitutes.append((font_name.split("+", 1)[-1], spec["label"]))
+            ref = FontManager.install_in_page(self.page, spec)
+            self.cache[key] = (spec, ref, _font_obj(spec))
+        return self.cache[key]
+
+    def cache_font(self, ref):
+        for spec, r, fobj in self.cache.values():
+            if r == ref:
+                return fobj
+        return fitz.Font("helv")
+
+
+def _char_styles(orig: dict, new_text: str) -> list[int]:
+    """Asigna a cada carácter nuevo el estilo del carácter original del que procede."""
+    if not orig["styles"]:
+        return [0] * len(new_text)
+    sm = difflib.SequenceMatcher(None, orig["text"], new_text, autojunk=False)
+    out = [0] * len(new_text)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        for k in range(j1, j2):
+            if tag == "equal":
+                out[k] = orig["styles"][i1 + (k - j1)]
+            elif tag == "replace":
+                out[k] = orig["styles"][min(i1 + (k - j1), i2 - 1)]
+            else:  # insert: hereda el estilo del carácter anterior
+                idx = i1 - 1 if i1 > 0 else 0
+                out[k] = orig["styles"][min(idx, len(orig["styles"]) - 1)]
+    return out
+
+
+def edit_lines(page, info: dict, new_text: str, fm: FontManager, doc, override: dict | None = None):
+    """Edita un bloque línea a línea sin mover lo que no cambia.
+    override: {"family","bold","italic","size","color"} si el usuario cambió el formato.
+    Devuelve la lista de tipografías sustituidas."""
+    orig = info["lines"]
+    new = new_text.split("\n")
+    dx, dy = orig[0]["dir"]
+    perp = (-dy, dx)
+    rot = info["rotate"]
+    fc = FontCache(fm, doc, page)
+    # qué líneas hay que reescribir
+    todo = []
+    for i in range(max(len(orig), len(new))):
+        o = orig[i] if i < len(orig) else None
+        n = new[i] if i < len(new) else None
+        if override is None and o is not None and n is not None and n == o["text"]:
+            continue
+        todo.append((i, o, n))
+    if not todo:
+        return []
+    remove_text(page, [o["bbox"] for _, o, _ in todo if o is not None])
+    last = orig[-1]
+    for i, o, n in todo:
+        if not n or not n.strip():
+            continue
+        ref_line = o or last
+        if o is not None:
+            origin = fitz.Point(o["origin"])
+        else:
+            k = i - (len(orig) - 1)
+            origin = fitz.Point(last["origin"].x + perp[0] * info["gap"] * k,
+                                last["origin"].y + perp[1] * info["gap"] * k)
+        # tramos de estilo
+        runs = []
+        if override is not None:
+            runs = [(n, None)]
+        else:
+            st = _char_styles(ref_line, n) if o is not None else [ref_line["styles"][-1] if ref_line["styles"] else 0] * len(n)
+            cur, buf = None, ""
+            for ch, k in zip(n, st):
+                if k != cur and buf:
+                    runs.append((buf, cur))
+                    buf = ""
+                cur = k
+                buf += ch
+            if buf:
+                runs.append((buf, cur))
+        # preparar fuentes y medir
+        prepared = []
+        total = 0.0
+        for text, k in runs:
+            if override is not None:
+                fam = override["family"]
+                base = info["font"] if fam is None else fam
+                spec, ref, fobj = fc.get(base, info["flags"], n, want=fam, bold=override["bold"],
+                                         italic=override["italic"])
+                size, color = override["size"], override["color"]
+            else:
+                fname, flags, size, col = ref_line["style_list"][k]
+                spec, ref, fobj = fc.get(fname, flags, "".join(t for t, kk in runs if kk == k))
+                color = int_to_rgb(col)
+            w = fobj.text_length(text, fontsize=size)
+            prepared.append((text, ref, size, color, w))
+            total += w
+        # alineación: conservar el anclaje del original
+        per_space = 0.0
+        if o is not None:
+            ow = o["bbox"].width if rot in (0, 180) else o["bbox"].height
+            align = info["align"]
+            shift = (ow - total) / 2 if align == 1 else (ow - total) if align == 2 else 0
+            origin = fitz.Point(origin.x + dx * shift, origin.y + dy * shift)
+            # párrafo justificado: repartir el espacio sobrante entre palabras (salvo la última línea)
+            if align == 3 and i < len(orig) - 1:
+                n_sp = n.strip().count(" ")
+                extra = ow - total
+                if n_sp and -0.35 * ow < extra < 0.35 * ow:
+                    per_space = extra / n_sp
+        p = fitz.Point(origin)
+        lead = len(n) - len(n.lstrip(" "))
+        pos = 0
+        for text, ref, size, color, w in prepared:
+            if per_space == 0.0:
+                page.insert_text(p, text, fontname=ref, fontsize=size, color=color, rotate=rot)
+                p = fitz.Point(p.x + dx * w, p.y + dy * w)
+                pos += len(text)
+                continue
+            fobj = fc.cache_font(ref)
+            for piece in re.split(r"( )", text):
+                if not piece:
+                    continue
+                pw = fobj.text_length(piece, fontsize=size)
+                if piece == " ":
+                    if pos >= lead:
+                        pw += per_space
+                else:
+                    page.insert_text(p, piece, fontname=ref, fontsize=size, color=color, rotate=rot)
+                p = fitz.Point(p.x + dx * pw, p.y + dy * pw)
+                pos += len(piece)
+    return fc.substitutes
+
+
+def fonts_needed(info: dict) -> list[tuple[str, int]]:
+    return list(info.get("fonts", []))
 
 
 def background_color(page, clip: fitz.Rect) -> tuple[float, float, float]:

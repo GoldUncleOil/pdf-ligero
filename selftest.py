@@ -41,9 +41,11 @@ def run(out_path: str | None, M) -> int:
     import updater
     from pdf_edit import ocr_lines_to_text, make_searchable
 
+    tmp = tempfile.mkdtemp(prefix="pdfligero_test_")
+    os.environ["PDFLIGERO_DATA"] = os.path.join(tmp, "datos")   # no tocar las fuentes del usuario
+    from pdf_edit import find_block, edit_lines
     res = {"version": M.APP_VERSION, "motor": fitz.VersionBind, "checks": {}}
     ok = True
-    tmp = tempfile.mkdtemp(prefix="pdfligero_test_")
     errors = []
     # los diálogos modales no deben bloquear la prueba
     QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.Yes)
@@ -152,6 +154,44 @@ def run(out_path: str | None, M) -> int:
         w.tool_actions["hand"].trigger()
         return f"ok ({w.statusBar().currentMessage()})"
 
+    def t_edit_format():
+        d = fitz.open()
+        p = d.new_page()
+        p.insert_htmlbox(fitz.Rect(60, 60, 540, 400),
+                         "<p style='text-align:justify;font-size:11pt'>Durante el tercer trimestre la empresa "
+                         "alcanzó un crecimiento del <b>18 por ciento</b> respecto al mismo periodo del año "
+                         "anterior, impulsado por la región <span style='color:#c00000'>Norte</span> y por el "
+                         "lanzamiento de la nueva línea de productos y servicios de la compañía.</p>")
+
+        def lines(dd):
+            return [("".join(s["text"] for s in l["spans"]), tuple(round(x, 1) for x in l["spans"][0]["origin"]),
+                     tuple(s["font"] for s in l["spans"])) for b in dd["blocks"] for l in b.get("lines", [])]
+        before = lines(p.get_text("dict"))
+        info = find_block(p, fitz.Point(150, 75))
+        assert info and len(info["lines"]) >= 3, "párrafo"
+        assert len(info["fonts"]) >= 2, f"no detectó la negrita: {info['fonts']}"
+        edit_lines(p, info, info["text"].replace("alcanzó", "consiguió"), w.fm, d)
+        after = lines(p.get_text("dict"))
+        same = sum(1 for x in before if x in after)
+        assert same == len(before) - 1, f"se movieron líneas: {same}/{len(before)}"
+        changed = [x for x in after if x not in before][0]
+        assert "consiguió" in changed[0].replace(" ", " "), "texto"
+        assert changed[1] == before[0][1], f"la línea cambió de posición: {changed[1]} != {before[0][1]}"
+        assert any("Bold" in f for f in changed[2]), "se perdió la negrita"
+        return f"ok ({same}/{len(before)} líneas intactas, negrita conservada)"
+
+    def t_fonts():
+        import shutil
+        fm = w.fm
+        assert fm.availability("ArialMT")["status"] == "installed", "Arial"
+        assert fm.availability("Helvetica")["status"] == "standard"
+        src = os.path.join(tmp, "MiTipografia.ttf")
+        shutil.copyfile(os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", "georgiab.ttf"), src)
+        fams = fm.import_files([src])
+        assert fams == ["Georgia"], fams
+        assert any(f.source == "local" for f in fm.faces), "no se registró"
+        return f"ok ({len(fm.faces)} tipografías)"
+
     def t_ocr():
         if not ocr_mod.languages():
             return "omitido: este Windows no tiene idiomas de OCR"
@@ -222,7 +262,8 @@ def run(out_path: str | None, M) -> int:
         assert not updater.newer_available({"version": "0.0.1"})
 
     for name, fn in (("abrir_y_visor", t_open), ("anotaciones_deshacer", t_annots), ("paginas", t_pages),
-                     ("busqueda", t_search), ("editar_texto", t_edit), ("ocr", t_ocr),
+                     ("busqueda", t_search), ("editar_texto", t_edit),
+                     ("editar_conservando_formato", t_edit_format), ("tipografias", t_fonts), ("ocr", t_ocr),
                      ("guardar_cifrar_optimizar", t_save), ("impresion", t_print),
                      ("actualizador", t_update)):
         check(name, fn)

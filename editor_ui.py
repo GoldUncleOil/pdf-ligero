@@ -34,7 +34,7 @@ class Worker(QThread):
 def register_app_fonts(fm: FontManager):
     """Hace que las fuentes descargadas se vean en la vista previa de Qt."""
     for f in fm.faces:
-        if f.source == "google":
+        if f.source in ("google", "local"):
             QFontDatabase.addApplicationFont(f.path)
 
 
@@ -66,6 +66,14 @@ class InlineEditor(QPlainTextEdit):
         self.document().setDocumentMargin(1)
         self.textChanged.connect(self._autogrow)
         self.min_h = 20
+        self.min_w = 60
+        self._wrap = True
+
+    def set_wrap(self, wrap: bool):
+        """Sin ajuste: cada línea del editor es una línea del PDF (lo que ves es lo que queda)."""
+        self._wrap = wrap
+        self.setLineWrapMode(QPlainTextEdit.WidgetWidth if wrap else QPlainTextEdit.NoWrap)
+        self._autogrow()
 
     def apply_style(self, family: str, px: float, color: QColor, bold: bool, italic: bool, align: int):
         f = QFont(family)
@@ -82,8 +90,15 @@ class InlineEditor(QPlainTextEdit):
         self._autogrow()
 
     def _autogrow(self):
-        h = int(self.document().size().height() * self.fontMetrics().lineSpacing()) + 6
+        fm = self.fontMetrics()
+        h = int(self.document().size().height() * fm.lineSpacing()) + 6
         self.setFixedHeight(max(self.min_h, h))
+        if not self._wrap:
+            w = max((fm.horizontalAdvance(l) for l in self.toPlainText().split("\n")), default=0) + 16
+            self.setFixedWidth(max(self.min_w, w))
+        else:
+            self.setMinimumWidth(self.min_w)
+            self.setMaximumWidth(16777215)
 
     def keyPressEvent(self, e):
         if e.key() == Qt.Key_Escape:
@@ -96,11 +111,24 @@ class InlineEditor(QPlainTextEdit):
 
 
 # ======================================================================= barra de formato
+STATUS_TEXT = {
+    "installed": ("✔", "#2e9a4a", "instalada en Windows"),
+    "downloaded": ("✔", "#2e9a4a", "descargada de Google Fonts"),
+    "local": ("✔", "#2e9a4a", "añadida por ti"),
+    "embedded": ("✔", "#2e9a4a", "incluida completa en el PDF"),
+    "standard": ("✔", "#2e9a4a", "estándar de PDF"),
+    "google": ("⬇", "#d08000", "no instalada · gratis en Google Fonts"),
+    "missing": ("⚠", "#d04030", "no instalada · se usará una parecida"),
+}
+
+
 class TextFormatBar(QToolBar):
     changed = Signal()
     apply = Signal()
     discard = Signal()
     manage_fonts = Signal()
+    download_font = Signal(str)
+    add_font_file = Signal()
 
     ORIGINAL = "__original__"
 
@@ -113,9 +141,21 @@ class TextFormatBar(QToolBar):
         self.cb_font = QComboBox()
         self.cb_font.setEditable(True)
         self.cb_font.setInsertPolicy(QComboBox.NoInsert)
-        self.cb_font.setMinimumWidth(230)
+        self.cb_font.setMinimumWidth(200)
+        self.cb_font.setMaximumWidth(240)
         self.cb_font.setMaxVisibleItems(25)
         self.addWidget(self.cb_font)
+        self.lbl = QLabel()
+        self.lbl.setTextFormat(Qt.RichText)
+        self.lbl.setStyleSheet("padding:0 6px")
+        self.lbl.setMaximumWidth(330)
+        self.addWidget(self.lbl)
+        self.b_get = QToolButton()
+        self.b_get.setStyleSheet("font-weight:bold")
+        self.b_get.clicked.connect(self._get_clicked)
+        self.b_get_act = self.addWidget(self.b_get)
+        self._get_action = None
+        self.addSeparator()
         self.sp_size = QDoubleSpinBox()
         self.sp_size.setRange(3, 300)
         self.sp_size.setDecimals(1)
@@ -140,20 +180,30 @@ class TextFormatBar(QToolBar):
             self.cb_align.addItem(t)
         self.addWidget(self.cb_align)
         self.addSeparator()
-        b = QToolButton(text="✔ Aplicar (Ctrl+Intro)")
+        b = QToolButton(text="✔ Aplicar")
+        b.setToolTip("Aplicar los cambios (Ctrl+Intro)")
         b.clicked.connect(self.apply.emit)
         self.addWidget(b)
-        b = QToolButton(text="✖ Cancelar (Esc)")
+        b = QToolButton(text="✖")
+        b.setToolTip("Cancelar (Esc)")
         b.clicked.connect(self.discard.emit)
         self.addWidget(b)
         self.addSeparator()
-        b = QToolButton(text="Aa Fuentes…")
+        self.chk_reflow = QCheckBox("Reajustar")
+        self.chk_reflow.setToolTip("Desactivado (recomendado): cada línea se queda en su sitio y solo se reescriben\n"
+                                   "las líneas que cambies, conservando negritas y colores.\n"
+                                   "Activado: el párrafo se vuelve a repartir en líneas (útil si añades mucho texto).")
+        self.addWidget(self.chk_reflow)
+        self.addSeparator()
+        b = QToolButton(text="＋ Tipografía")
+        b.setToolTip("Añadir una tipografía desde un archivo .ttf u .otf")
+        b.clicked.connect(self.add_font_file.emit)
+        self.addWidget(b)
+        b = QToolButton(text="Aa")
         b.setToolTip("Ver las fuentes del documento y descargar de Google Fonts")
         b.clicked.connect(self.manage_fonts.emit)
         self.addWidget(b)
-        self.lbl = QLabel()
-        self.lbl.setStyleSheet("color:#888;padding-left:8px")
-        self.addWidget(self.lbl)
+
         self.reload_fonts()
         self._set_color(self.color)
         for sig in (self.cb_font.currentIndexChanged, self.sp_size.valueChanged, self.b_bold.toggled,
@@ -210,6 +260,43 @@ class TextFormatBar(QToolBar):
 
     def rgb(self):
         return (self.color.redF(), self.color.greenF(), self.color.blueF())
+
+    def set_detection(self, avail: list[dict] | None):
+        """Muestra qué tipografía se ha detectado y si está disponible."""
+        self._get_action = None
+        self.b_get_act.setVisible(False)
+        if not avail:
+            self.lbl.setText("<span style='color:#888'>Texto nuevo</span>")
+            return
+        parts = []
+        tips = []
+        for a in avail[:3]:
+            icon, color, txt = STATUS_TEXT.get(a["status"], ("?", "#888", a["status"]))
+            parts.append(f"<b>{a['name']}</b> <span style='color:{color}'>{icon}</span>")
+            tips.append(f"{a['name']}: {txt}")
+        self.lbl.setText(" · ".join(parts))
+        self.lbl.setToolTip("\n".join(tips))
+        worst = next((a for a in avail if a["status"] == "google"), None) or \
+            next((a for a in avail if a["status"] == "missing"), None)
+        if worst and worst["status"] == "google":
+            self.b_get.setText(f"⬇ Descargar «{worst['google']}»")
+            self.b_get.setToolTip("Descarga gratis la tipografía de Google Fonts para que el texto quede igual")
+            self._get_action = ("google", worst["google"])
+            self.b_get_act.setVisible(True)
+        elif worst:
+            self.b_get.setText("＋ Tengo el archivo…")
+            self.b_get.setToolTip(f"«{worst['name']}» no está en tu equipo. Si tienes el archivo .ttf/.otf, añádelo.")
+            self._get_action = ("file", worst["name"])
+            self.b_get_act.setVisible(True)
+
+    def _get_clicked(self):
+        if not self._get_action:
+            return
+        kind, name = self._get_action
+        if kind == "google":
+            self.download_font.emit(name)
+        else:
+            self.add_font_file.emit()
 
 
 # ======================================================================= gestor de fuentes
@@ -285,6 +372,9 @@ class FontsDialog(QDialog):
         self.lst_dl = QListWidget()
         v.addWidget(self.lst_dl)
         h = QHBoxLayout()
+        b = QPushButton("＋ Añadir desde archivo…")
+        b.clicked.connect(self.add_files)
+        h.addWidget(b)
         b = QPushButton("Abrir carpeta")
         b.clicked.connect(lambda: os.startfile(fonts_dir()))
         h.addWidget(b)
@@ -293,7 +383,7 @@ class FontsDialog(QDialog):
         h.addWidget(b)
         h.addStretch()
         v.addLayout(h)
-        self.tabs.addTab(w, "Descargadas")
+        self.tabs.addTab(w, "Añadidas")
 
         bb = QDialogButtonBox(QDialogButtonBox.Close)
         bb.rejected.connect(self.reject)
@@ -334,9 +424,11 @@ class FontsDialog(QDialog):
         self.lst_dl.clear()
         seen = set()
         for f in self.fm.faces:
-            if f.source == "google" and f.family not in seen:
+            if f.source in ("google", "local") and f.family not in seen:
                 seen.add(f.family)
-                self.lst_dl.addItem(f.family)
+                it = QListWidgetItem(f"{f.family}   ·   {'Google Fonts' if f.source == 'google' else 'archivo propio'}")
+                it.setData(Qt.UserRole, f.family)
+                self.lst_dl.addItem(it)
 
     def _gf_loaded(self, res, err):
         if err:
@@ -409,12 +501,27 @@ class FontsDialog(QDialog):
             return
         self._download(fams)
 
+    def add_files(self):
+        from PySide6.QtWidgets import QFileDialog
+        files, _ = QFileDialog.getOpenFileNames(self, "Añadir tipografías", "",
+                                                "Tipografías (*.ttf *.otf)")
+        if not files:
+            return
+        try:
+            fams = self.fm.import_files(files)
+        except Exception as ex:
+            QMessageBox.warning(self, "Tipografías", f"No se pudo añadir:\n{ex}")
+            return
+        register_app_fonts(self.fm)
+        self.refresh()
+        QMessageBox.information(self, "Tipografías", "Añadidas: " + ", ".join(fams))
+
     def remove_selected(self):
         it = self.lst_dl.currentItem()
         if not it:
             return
         import json
-        fam = it.text()
+        fam = it.data(Qt.UserRole) or it.text()
         meta_path = os.path.join(fonts_dir(), "index.json")
         try:
             meta = json.load(open(meta_path, encoding="utf-8"))
