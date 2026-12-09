@@ -29,6 +29,7 @@ from editor_ui import (InlineEditor, TextFormatBar, FontsDialog, OcrDialog,  # n
 from pdf_edit import (find_block, replace_block, write_text, ocr_lines_to_text,  # noqa: E402
                       make_searchable, edit_lines)
 import ocr as ocr_mod  # noqa: E402
+import winassoc  # noqa: E402,F401  (incluido en el .exe)
 import updater  # noqa: E402
 from version import APP_VERSION, UPDATE_REPO  # noqa: E402
 
@@ -762,7 +763,8 @@ class MainWindow(QMainWindow):
 
         m = mb.addMenu("A&yuda")
         m.addAction(self._act("Atajos y ayuda", self.show_help, "F1"))
-        m.addAction(self._act("Establecer como lector de PDF predeterminado…", self.default_app_help))
+        m.addAction(self._act("Registrar como lector de PDF predeterminado…", self.default_app_help))
+        m.addAction(self._act("Quitar registro como lector de PDF", self.default_app_remove))
         m.addSeparator()
         self.a_upd = self._act("Buscar actualizaciones…", lambda: self.check_updates(silent=False))
         self.a_upd_auto = self._act("Avisarme al iniciar si hay una versión nueva", None, checkable=True)
@@ -1977,13 +1979,39 @@ class MainWindow(QMainWindow):
 dúplex manual, marca de agua, preajustes…).""")
 
     def default_app_help(self):
-        QMessageBox.information(self, "Lector predeterminado",
-                                "Para abrir los PDF con esta aplicación al hacer doble clic:\n\n"
-                                "1. Clic derecho sobre cualquier archivo .pdf → «Abrir con» → «Elegir otra aplicación».\n"
-                                "2. «Buscar otra aplicación en el equipo» y selecciona PDFLigero.exe.\n"
-                                "3. Marca «Usar siempre esta aplicación».\n\n"
-                                "Windows no permite que un programa se establezca solo como predeterminado.")
-        os.startfile("ms-settings:defaultapps") if sys.platform == "win32" else None
+        import winassoc
+        if not getattr(sys, "frozen", False):
+            QMessageBox.information(self, "Lector predeterminado",
+                                    "Esta opción funciona con PDFLigero.exe, no al ejecutar el código fuente.")
+            return
+        exe = sys.executable
+        if "scratch" in exe.lower() or "\\temp\\" in exe.lower():
+            r = QMessageBox.question(self, "Lector predeterminado",
+                                     f"PDF Ligero está en:\n{exe}\n\nParece una carpeta temporal. Si luego mueves o "
+                                     "borras el .exe, los PDF dejarán de abrirse. ¿Registrar igualmente?")
+            if r != QMessageBox.Yes:
+                return
+        try:
+            winassoc.register(exe)
+        except Exception as ex:
+            QMessageBox.critical(self, "Lector predeterminado", f"No se pudo registrar:\n{ex}")
+            return
+        QMessageBox.information(
+            self, "Lector predeterminado",
+            "PDF Ligero ya está registrado como lector de PDF.\n\n"
+            "Ahora se abrirá Configuración: en «.pdf» elige «PDF Ligero» y pulsa «Establecer como "
+            "predeterminado». Windows exige que este último paso lo hagas tú.\n\n"
+            "Si algún día mueves el .exe a otra carpeta, vuelve a usar esta opción.")
+        winassoc.open_settings()
+
+    def default_app_remove(self):
+        import winassoc
+        try:
+            winassoc.unregister()
+        except Exception as ex:
+            QMessageBox.critical(self, "Lector predeterminado", str(ex))
+            return
+        QMessageBox.information(self, "Lector predeterminado", "Se quitó el registro de PDF Ligero.")
 
     def dragEnterEvent(self, e):
         if e.mimeData().hasUrls():
